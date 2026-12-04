@@ -1,0 +1,19 @@
+# Chaos Blue (aoi-harvest) - Threat Model & Honesty Statement
+
+> **Work in progress.** This threat model describes the current state of an actively developed research project. Items below change as the work does.
+
+## What This System Protects Against
+1. **Sensor failure, stalling, or bias:** Every raw supplemental byte stream (`audio`, `esp32`, `guitar-*`) passes repetition and proportion health gates before entering the SHA3-512 pool. Failed sources latch `quarantined` and admit 0 bytes.
+2. **Weak or compromised hardware:** Fresh OS CSPRNG bytes (`getrandom()`) are mixed into **every** output derivation as a mandatory floor. Calibrated physical sources (`audio` PCM2902 continuous `ch0`, assessed via NIST SP 800-90B `ea_non_iid` H_I=2.5746 + 1000x1000 `ea_restart` PASSED, conservatively credited at `2.00 bits/byte` with Section 4.4 RCT=16 / APT=190 at alpha=2^-30) earn `min(H_assessed, H_live_mcv)` bits only while passing continuous health tests. Unassessed sources (`esp32`, `guitar-*`, RF, counters) remain credited 0 bits.
+3. **Post-quantum harvest-now-decrypt-later & single-assumption breaks:** Crystallized bundles (`AOIVLT02` / `aoi-public-v2`) combine **ML-KEM-1024** (FIPS 203, Category 5 lattice KEM), **ML-DSA-87** (FIPS 204, Category 5 lattice signature), and **SLH-DSA-SHAKE-256f** (FIPS 205, Category 5 stateless hash-based signature). Vault seeds are sealed with Argon2id + AES-256-GCM bound to `SHA3-512(public.json)` as AAD.
+4. **USB serial spoofing & replay:** ESP32 frames require HMAC-SHA3-256 over `aoi/esp32/v1 || seq_be64 || data` with strictly increasing `seq = (boot_counter << 32) | frame_index` persisted in ESP32 flash.
+5. **Ledger tampering & rogue re-signing:** `guitar-ledger.jsonl` is signed by Aoi's persistent `ML-DSA-87` key (`~/.config/aoi-harvest/ledger-key`, mode `0600`), hash-chained over both payload and signature, re-verified from genesis on startup, and externally pinned via `AOI_LEDGER_FP` in `aoi-bot`.
+6. **Browser / network abuse:** HTTP binds only to loopback or Headscale IPv4 (`100.64.0.0/10`), enforces exact `Host`/`Origin` matching, `HttpOnly; SameSite=Strict` cookies, strict CSP, and a configurable GuitaRNG UDP bind (loopback by default; bind to a tailnet or LAN address only behind a firewall).
+
+## What This System Does NOT Claim
+* **Not FIPS 140-3 or SP 800-90B validated:** External `ea_non_iid`, `dieharder`, `ent`, and `rngtest` runs are engineering audits using NIST's reference tools - not formal laboratory certification.
+* **Unassessed sources remain 0-bit credited:** Only `audio` (PCM2902 continuous `ch0`) carries SP 800-90B reference-tool credit (`2.00 bits/byte`, `ea_non_iid` + `ea_restart` passed). `esp32`, `guitar-*`, RF RSSI, timing, ethernet, and NVMe remain credited 0 bits until individually assessed from raw unconditioned dumps.
+* **Not a presence detector:** Wi-Fi and BLE RSSI movement indicators detect RF variation, not people.
+* **Does not survive host root compromise:** If an attacker has root on the Aoi host, they can read RAM, `ledger-key`, and `.aoi_esp32.env`.
+* **Tail truncation of the ledger:** A hash chain alone cannot detect deletion of the newest entries from the end. `tools/anchor_ledger.py` records the verified chain head in an append-only checkpoint log and detects rewinds, same-sequence equivocation and signer key changes; this only protects anything when the checkpoints leave the host (`--git-push` or `--ots`), because an attacker who can edit the ledger can also edit a local checkpoint file.
+* **Ledger rewrite by a key holder (open):** An attacker with root can read `ledger-key`, rewrite history and extend the chain past the last anchored head. The anchor tool does not yet check that the previously anchored entry is still present in the current chain, so this case is not detected today.

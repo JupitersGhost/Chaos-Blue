@@ -1,0 +1,21 @@
+# Build output
+/target/
+/firmware/target/
+
+# Real configuration and runtime state (never commit)
+aoi.toml
+*.env
+.env*
+*.jsonl
+aoi-status.json
+external-audit.json
+*.json.tmp
+
+# Key material and vaults
+vaults/
+*.aoi-vault
+ledger-key
+api-token
+
+# Audit and entropy dumps
+*.bin

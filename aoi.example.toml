@@ -1,0 +1,45 @@
+http = "127.0.0.1:8787"
+# Tailnet access: set http to this host's exact Headscale/Tailscale IPv4 (tailscale ip -4).
+# For LAN devices, change UDP bind to your local LAN IP or 0.0.0.0.
+# GuitaRNG UDP is unauthenticated; restrict sender access with your firewall.
+udp_ip = "127.0.0.1"
+guitar_ports = [5156, 5157, 5158, 5159, 5160]
+# Prefer the persistent path from: ls -l /dev/serial/by-id/
+# esp32_serial = "/dev/ttyUSB0"
+local_interval_ms = 250
+# Uncomment and point at an existing directory to enable minting (mode 0700).
+# export_dir = "/home/YOUR_USER/aoi-harvest/vaults"
+
+# Optional files; each directory must already exist. Uncomment to enable.
+# status_json = "/home/YOUR_USER/aoi-harvest/aoi-status.json"
+# guitar_ledger = "/home/YOUR_USER/aoi-harvest/guitar-ledger.jsonl"
+
+# Optional Linux radio observation. Both sources stay disabled until configured.
+# Existing configuration without [radio] remains valid.
+[radio]
+# wifi_interface = "wlan0"
+# bluetooth_enabled = true
+interval_ms = 2000
+bluetooth_scan_seconds = 5
+stale_seconds = 20
+window_samples = 12
+min_samples = 4
+# Possible movement needs >=2 changes of this size in the last 3 steps,
+# AND this much standard deviation over the same transmitter's window.
+delta_db = 6.0
+stddev_db = 3.0
+
+# Physical entropy credit (bits per byte) for the PCM2902 audio source.
+# 0.0 = uncredited. Do not copy someone else's value: assess YOUR hardware.
+# 1. Capture raw continuous ch0 low bytes from your own device (see
+#    capture_continuous_pcm2902 in tools/external_audit.py, which also runs
+#    ea_non_iid but deletes its capture afterwards).
+# 2. Run NIST's SP 800-90B reference tools on your capture: ea_non_iid, then
+#    the 1000x1000 ea_restart test.
+# 3. Round the resulting H down and set it here. RCT/APT cutoffs are derived
+#    from it per SP 800-90B Section 4.4; credit = min(assessed H, live MCV).
+# Reference: the author's PCM2902 assessed at H_I = 2.5746 bits/byte with
+# ea_restart passed, configured conservatively as 2.0 (RCT 16 / APT 190 at alpha 2^-30).
+[credit]
+audio_h_per_byte = 0.0
+alpha_bits = 30.0

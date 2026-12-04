@@ -1,0 +1,17 @@
+[target.xtensa-esp32-none-elf]
+runner = "espflash flash --monitor --chip esp32"
+
+[build]
+target = "xtensa-esp32-none-elf"
+rustflags = [
+  "-C", "link-arg=-nostartfiles",
+  "-C", "link-arg=-Tlinkall.x",
+  # esp-rom-sys 0.1.5 lacks three ESP32 ROM symbols that libbtdm_app.a
+  # references; addresses from ESP-IDF master components/esp_rom/esp32/ld/esp32.rom.ld
+  "-C", "link-arg=-Wl,--defsym=ld_iscan_evt_start_cbk=0x4003b58c",
+  "-C", "link-arg=-Wl,--defsym=ld_page_evt_start_cbk=0x4003cf40",
+  "-C", "link-arg=-Wl,--defsym=ld_pscan_evt_start_cbk=0x4003e924",
+]
+
+[unstable]
+build-std = ["alloc", "core"]
