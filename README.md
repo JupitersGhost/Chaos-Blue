@@ -15,6 +15,30 @@ The point is that you do not have to trust it. Every cryptographic primitive is 
 
 Version 0.8.0. Thirteen Rust source files, one embedded HTML dashboard, Python tools, and the Aoi-ChaosField ESP32 firmware. A compact successor inspired by EntropicChaos MK2's conditioner, health/provenance and PQC pipeline. This is a new implementation, not a drop-in replacement for the large MK2 application or its historic serial firmware protocols.
 
+## Why this matters now
+
+Post-quantum migration has deadlines. U.S. Executive Order 14412 (June 2026) requires federal high-value systems to move key establishment to post-quantum cryptography by the end of 2030 and signatures by the end of 2031, and NIST's transition guidance deprecates quantum-vulnerable public-key algorithms after 2030 and disallows them after 2035. The stated reason is harvest now, decrypt later: encrypted data collected today can be read once a large quantum computer exists.
+
+Almost all of that work is about swapping algorithms. Much less of it asks where the randomness that creates the new keys comes from. A post-quantum key is exactly as strong as the seed it was generated from, and post-quantum keys depend on the same entropy sources as the keys they replace. Chaos Blue is an experiment in making that seed auditable: physical noise you can inspect, assessed with NIST's SP 800-90B reference tools, with a signed record of what went into every key.
+
+**Why three algorithms.** Each mint pairs ML-KEM-1024 with two signatures built on different mathematics: ML-DSA-87 (structured lattices) and SLH-DSA-SHAKE-256f (hash functions only). In November 2026, published research gave a new, asymptotically faster quantum algorithm for some of the structured-lattice problems behind ML-KEM and ML-DSA. Independent cryptographers assessed that it does not threaten either standard at the parameter sizes in use, and recommended the highest security levels available plus algorithms with different mathematical foundations. Chaos Blue already uses the Category 5 parameter sets, and every bundle carries an SLH-DSA signature that does not depend on lattices at all. Key establishment is still lattice-only; a hybrid KEM is on the [Roadmap](#roadmap).
+
+Sources: [EO 14412](https://www.whitehouse.gov/presidential-actions/2026/06/securing-the-nation-against-advanced-cryptographic-attacks/), [NIST post-quantum cryptography](https://csrc.nist.gov/projects/post-quantum-cryptography), [World Economic Forum on entropy and PQC](https://www.weforum.org/stories/cybersecurity/global-race-quantum-safe-cybersecurity/), [coverage of the November 2026 lattice research and expert assessment](https://www.csoonline.com/article/4255093/anthropics-ai-driven-cryptography-breakthrough-puts-enterprise-crypto-agility-to-the-test.html).
+
+## At a glance
+
+| | |
+|---|---|
+| Status | Work in progress, version 0.8.0, not externally reviewed |
+| Daemon | Rust (`aoi-harvest`), Linux, tested on a Raspberry Pi 5 |
+| Firmware | Rust/Embassy on a classic ESP32 (`firmware/`) |
+| Physical sources | Guitar and bass pickups (ESP32), USB audio codec, ESP32 TRNG, Wi-Fi/BLE RSSI, scheduler timing |
+| Entropy assessment | NIST SP 800-90B reference tools (`ea_non_iid`, `ea_restart`); Section 4.4 RCT/APT from assessed H |
+| Conditioning | SHA3-512 pool with a mandatory OS CSPRNG floor |
+| Post-quantum algorithms | ML-KEM-1024 (FIPS 203), ML-DSA-87 (FIPS 204), SLH-DSA-SHAKE-256f (FIPS 205) |
+| Self-verification | NIST ACVP and CAVP known-answer tests, self-attack suite, independence monitor, signed hash-chained ledger |
+| License | Apache 2.0 |
+
 ## Verify it yourself
 
 No hardware needed. Install stable Rust (tested with 1.98.1), then:
@@ -124,6 +148,8 @@ Setting `audio_enabled = false` disables capture. `arecord` from `alsa-utils` mu
 
 ## Pool statistics and bot access
 
+<details><summary>Show pool statistics details</summary>
+
 The dashboard opens with an Entropy pool panel. Aoi counts, per source, the bytes it actually mixed into the SHA3-512 pool, in non-overlapping 8192-byte windows, and reports Shannon, MCV (plug-in min-entropy) and chi-square for each window. Only counts are kept, never the bytes.
 
 | Figure | What it measures |
@@ -141,7 +167,11 @@ For bots and scripts there are three ways to read the same numbers:
 - `GET /api/pool` adds per-source windows and one hour of history at 10 s steps. Both need the bearer token, for example `python3 tools/bot.py pool` with `AOI_API_TOKEN` set to the pairing token.
 - Optional file, no token needed: add a root-level line such as `status_json = "/home/YOUR_USER/aoi-harvest/aoi-status.json"` to `aoi.toml` before `[radio]`. Aoi rewrites it every 10 s (written to a temporary file, then renamed, so a reader never sees half a file) with mode 0640. It holds the same JSON as `/api/status` plus `written_at`, and never pool bytes or keys.
 
+</details>
+
 ## Bot API
+
+<details><summary>Show the full API reference</summary>
 
 Bots use `Authorization: Bearer <token>`; paired browsers use their session cookie. No CORS headers are enabled. The exact Host and Origin checks reject cross-origin browser control. Keep browser pages and API callers on the configured exact URL.
 
@@ -178,6 +208,8 @@ python3 tools/bot.py reset guitar-1
 Configuration is read at startup. Minting runs synchronously in the small HTTP service; source collection continues in its own threads. This is a workstation/tailnet service, not a hardened multi-tenant network server. A slow local authenticated client can delay other control requests. Process memory and passphrases in the launch environment remain within the host's trust boundary. Protect the host, backups and passphrase independently.
 
 `tools/echoing_decay.py` is a discord.py plugin for an existing bot (call `register(bot, owner_check)` and `start(bot)`), not a standalone program. It reads the status and audit JSON files and the local API. Set `CHANNEL_ECHOING_DECAY` and `AOI_LEDGER_FP` in its environment.
+
+</details>
 
 ## PQC minting
 
@@ -230,6 +262,8 @@ Derive a 32-byte AES key with Argon2id v0x13, memory 19456 KiB, iterations 2, pa
 
 ## Browser pairing and tailnet access
 
+<details><summary>Show pairing and tailnet setup</summary>
+
 ### Persistent browser pairing
 
 Aoi remembers the browser using a **90-day HttpOnly, SameSite=Strict cookie**. Refreshing, reopening the same browser profile, or restarting Aoi does not require another token entry. A new phone, another browser profile, private browsing, deleted cookies, expiry, secret rotation, or a different dashboard IP/port requires pairing again. The login is independent of an SSH session: the browser proves possession of a pairing token, not your SSH identity.
@@ -257,6 +291,8 @@ Bind the HTTP setting to the **Pi's exact IPv4 address** reported by `tailscale 
 Start Aoi with the updated config and browse on your Windows Headscale peer to `http://<Pi-Headscale-IP>:8787/` (or your configured port). Use that exact numeric IP and port, since the existing Host and Origin checks deliberately reject other names/aliases. Pair each browser once using the local pairing token. API routes require either a valid browser session or a bearer token; the initial static HTML page contains no token. Keep the existing API token/passphrase environment settings when restarting the service.
 
 The Windows peer must be connected to the same Headscale network, and your tailnet ACLs and Pi firewall must permit that peer to the configured TCP port. The application is HTTP inside the encrypted tailnet connection; do not forward the dashboard through a public proxy or router. Restrict tailnet access to the intended peer(s). Binding a CGNAT-range address alone is not identity authentication; the actual Headscale interface, ACLs and bearer token provide the intended access boundary.
+
+</details>
 
 ## ESP32: Aoi-ChaosField
 
@@ -311,6 +347,8 @@ A Python reference encoder is included in `tools/bot.py` for firmware integratio
 
 ## GuitaRNG wire contract
 
+<details><summary>Show the GuitaRNG wire contract</summary>
+
 One UDP datagram contains **32–4096 raw bytes**, with no header or JSON. The configured receiving port selects the source label. This intentionally small interface requires a sender adapter if your existing GuitaRNG sends another encoding. It does not assume compatibility with an unseen payload format. Bind `udp_ip` to the receiver's LAN address to receive remote traffic, and restrict the unencrypted, unauthenticated GuitaRNG ports to trusted senders with your firewall. Source labels identify receiver ports, not authenticated hardware identities.
 
 ### UDP receiver coexistence
@@ -319,7 +357,11 @@ Only one listener should own each GuitaRNG receiving port. If your existing Pyth
 
 Do not use SO_REUSEPORT to try to duplicate UDP delivery: load-sharing sockets are not a broadcast/fanout mechanism.
 
+</details>
+
 ## Wi-Fi / Bluetooth RSSI and possible movement
+
+<details><summary>Show radio collector details</summary>
 
 These collectors are optional, Linux-only, and independent of ESP32 firmware. Install the Linux distribution's `iw` and BlueZ (`bluetoothctl`) tools. On Debian/Raspberry Pi OS, the package names are `iw` and `bluez`. Aoi does not invoke `sudo`, pair devices, make the adapter discoverable, change your connection, or automatically power/unblock a radio.
 
@@ -354,6 +396,8 @@ Interference, transmitter power control, antenna orientation, multipath, actual 
 
 `python3 tools/radio_smoke.py` is a Linux fixture test against the built binary; no physical radio needed.
 
+</details>
+
 ## Known limitations
 
 This is a work in progress. As of 0.8.0:
@@ -369,7 +413,7 @@ This is a work in progress. As of 0.8.0:
 1. **Done for audio:** SP 800-90B linked credit (`ea_non_iid` + `ea_restart`, Section 4.4 RCT/APT from H, credit = min(assessed, live)). **Next:** the same for the ESP32 and GuitaRNG sources from raw, unconditioned dumps (dumped samples never feed output).
 2. **Done:** the entropy birth certificate. Each minted `public.json` carries, inside its ML-DSA-87 and SLH-DSA signatures, the credited sources at mint time, their assessed and effective H, credited bits since the last mint, health state, ledger head and KAT status. **Next:** require at least 1024 credited bits per SHA3-512 block before a mint, instead of only recording them.
 3. **Started:** external ledger anchoring (`tools/anchor_ledger.py`). **Next:** verify that the last anchored entry is still in the current chain, and anchor off-host by default.
-4. **Hybrid KEM and additional signature families** (X25519 + ML-KEM-1024; HQC and FN-DSA once their FIPS standards are final).
+4. **Algorithm diversity for key establishment.** Key exchange is currently ML-KEM only. **Next:** a hybrid KEM (X25519 + ML-KEM-1024), then HQC once its FIPS is final and an unstructured-lattice option such as FrodoKEM; FN-DSA signatures once FIPS 206 is final.
 
 ## References
 
