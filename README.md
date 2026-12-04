@@ -1,4 +1,4 @@
-<!-- header image goes here -->
+<p align="center"><img src="assets/header.png" alt="Jupiter Labs: Chaos Blue" width="100%"></p>
 
 # Chaos Blue
 
