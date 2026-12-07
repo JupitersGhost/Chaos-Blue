@@ -107,7 +107,7 @@ Set `audio_h_per_byte` in `[credit]` (see `aoi.example.toml`) to the assessed H 
 
 ### Input diagnostics (uncredited sources)
 
-Byte-symbol repetition limit: 32 equal consecutive bytes. Proportion limit: more than 64 occurrences of any byte in a 512-byte window. The checks retain state across datagrams; a failure latches quarantine until the authenticated reset action. The initial 1024 bytes warm up the checker. These are conservative **diagnostics**, not calibrated SP 800-90B RCT/APT thresholds or an entropy estimate. Passing deterministic patterns can still pass them. UDP inputs are capped at 100 packets/second each and 32–4096 payload bytes. Last-seen age over five seconds is shown as stale. A reset restarts health warmup and preserves cumulative counters.
+Byte-symbol repetition limit: 32 equal consecutive bytes. Proportion limit: more than 64 occurrences of any byte in a 512-byte window. The checks retain state across datagrams; a failure quarantines the source (0 bytes admitted). It recovers by the authenticated reset action or, by default, automatically after `[health] auto_reset_seconds` (30 s; `0` = manual only). SP 800-90B credited sources recover automatically only with `auto_reset_credited = true`. The initial 1024 bytes warm up the checker; bytes that pass the checks during warmup are mixed into the pool but earn 0 credited bits until warmup completes. A source whose UDP bind or receive fails (for example, the tailnet address is not up yet at boot) retries with backoff instead of stopping. These are conservative **diagnostics**, not calibrated SP 800-90B RCT/APT thresholds or an entropy estimate. Passing deterministic patterns can still pass them. UDP inputs are capped at 100 packets/second each and 32–4096 payload bytes. Last-seen age over five seconds is shown as stale. A reset restarts health warmup and preserves cumulative counters.
 
 ### Host inputs
 
@@ -115,7 +115,7 @@ Alongside the OS CSPRNG, scheduler timing, Wi-Fi RSSI, Bluetooth discovery RSSI,
 
 | Source | Input | Behavior |
 |---|---|---|
-| audio | ALSA capture from USB ID `08bb:2902` (Texas Instruments PCM2902) | Finds card number each time, captures one second of 48 kHz stereo 16-bit PCM into memory every ~4 seconds, takes 2048 continuous left-channel (ch0) low bytes, the exact process that was assessed, skips quiet/steady input, applies existing diagnostic health checks before mixing; stores no audio and does not stream it to the browser. |
+| audio | ALSA capture from USB ID `08bb:2902` (Texas Instruments PCM2902) | Finds card number each time, captures one second of 48 kHz stereo 16-bit PCM into memory every ~4 seconds, skips the first 4096 frames (~85 ms device-open settling), keeps the left-channel (ch0) low byte of the next 2048 contiguous frames, skips quiet/steady input, applies SP 800-90B RCT/APT health tests (calibrated when `[credit] audio_h_per_byte` is set) before mixing; stores no audio and does not stream it to the browser. |
 | ethernet | `eth0` `/sys/class/net/.../statistics/` RX/TX bytes and packet counters | Reports RX/TX B/s and packets/s. Mixes changes as predictable, uncredited telemetry; idle periods do not get mixed. |
 | nvme | `/sys/block/nvme0n1/stat` | Reports read/write B/s and I/O operations/s. Mixes counter changes as predictable, uncredited telemetry; no extra disk I/O is generated. |
 
@@ -191,7 +191,7 @@ Bots use `Authorization: Bearer <token>`; paired browsers use their session cook
 | GET | `/api/audit-stream?bytes=N` | raw conditioned bytes for external test suites |
 | POST | `/api/random` | `{}` → 64 bytes as hex |
 | POST | `/api/mint` | `{}` → Category-5 Tri-PQC public record and saved vault; 2-second cooldown |
-| POST | `/api/crystallize` | `{}` → Category-5 Tri-PQC vault + signed semi-ledger entry; 2-second cooldown |
+| POST | `/api/crystallize` | `{}` → Category-5 Tri-PQC vault + signed semi-ledger entry; 2-second cooldown; 400 when minting is disabled (no `export_dir` or passphrase under 16 characters) |
 | POST | `/api/reset` | `{"source":"guitar-1"}` → reset source diagnostics |
 
 ```sh
@@ -308,7 +308,7 @@ Use `ls -l /dev/serial/by-id/` and `ls /dev/ttyACM* /dev/ttyUSB*` to identify th
 esp32_serial = "/dev/serial/by-id/usb-Espressif_...-if00"
 ```
 
-Set `AOI_ESP32_KEY` in the Aoi service environment to 64 hex characters (32 bytes). Provide the matching bytes to firmware securely (the firmware reads the same variable at build time). The Aoi user needs serial device access; on Raspberry Pi OS this commonly means membership in `dialout` (`id -nG aoi`), followed by a fresh login/service restart after adding the user. Only one process should open the serial device. Aoi sets 115200, raw, no echo with `stty -F`; USB CDC may ignore the baud value, but a UART bridge such as the NodeMCU's CP2102 does not.
+Set `AOI_ESP32_KEY` in the Aoi service environment to 64 hex characters (32 bytes). Provide the matching bytes to firmware securely (the firmware reads the same variable at build time). The Aoi user needs serial device access; on Raspberry Pi OS this commonly means membership in `dialout` (`id -nG aoi`), followed by a fresh login/service restart after adding the user. Only one process should open the serial device. Aoi sets 115200, raw, no echo, no hang-up-on-close directly on the open tty (termios, no external `stty`); USB CDC may ignore the baud value, but a UART bridge such as the NodeMCU's CP2102 does not.
 
 ### Serial line types
 

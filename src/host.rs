@@ -76,12 +76,21 @@ fn capture(card: u8) -> Result<Zeroizing<Vec<u8>>, String> {
     Ok(bytes)
 }
 
-// Continuous ch0 (left channel) S16_LE low bytes. Matches the exact process assessed
-// with NIST SP 800-90B ea_non_iid + 1000x1000 ea_restart (PCM2902 duplicates mono L=R).
+/// Frames skipped at the start of each capture (~85 ms at 48 kHz) so the credited
+/// slice comes from settled ADC output, not the device-open transient.
+const AUDIO_SETTLE_FRAMES: usize = 4096;
+/// Frames kept per capture (unchanged: 2048 low bytes per ~4 s cycle).
+const AUDIO_KEEP_FRAMES: usize = 2048;
+
+// Continuous ch0 (left channel) S16_LE low bytes, taken contiguously after the settling
+// prefix, like the long continuous ea_non_iid dump (PCM2902 duplicates mono L=R).
 fn audio_observation(raw: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     if raw.len() < 4096 || raw.len() % 4 != 0 { return None; }
-    let mut out = Zeroizing::new(Vec::with_capacity(2048));
-    for frame in raw.chunks_exact(4).take(2048) {
+    let frames = raw.len() / 4;
+    // Short captures still yield their latest frames rather than nothing.
+    let start = AUDIO_SETTLE_FRAMES.min(frames.saturating_sub(AUDIO_KEEP_FRAMES));
+    let mut out = Zeroizing::new(Vec::with_capacity(AUDIO_KEEP_FRAMES));
+    for frame in raw.chunks_exact(4).skip(start).take(AUDIO_KEEP_FRAMES) {
         out.push(frame[0]);
     }
     if out.len() < 512 { return None; }
@@ -180,6 +189,14 @@ mod tests {
         let mut pcm = vec![0u8; 192000];
         for (i, sample) in pcm.chunks_exact_mut(2).enumerate() { sample[0] = (i % 251) as u8; }
         assert!(audio_observation(&pcm).is_some());
+        // The settling prefix is skipped: a loud startup transient followed by settled
+        // signal yields bytes only from the settled part (frame 4096 onward).
+        let mut marked = pcm.clone();
+        for frame in marked.chunks_exact_mut(4).take(AUDIO_SETTLE_FRAMES) { frame[0] = 0xFE; }
+        let obs = audio_observation(&marked).unwrap();
+        assert_eq!(obs.len(), AUDIO_KEEP_FRAMES);
+        assert!(!obs.contains(&0xFE));
+        assert_eq!(obs[0], marked[AUDIO_SETTLE_FRAMES * 4]);
         let dir = std::env::temp_dir().join(format!("aoi-audio-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("card2/pcm0c")).unwrap();

@@ -26,6 +26,8 @@ pub struct Config {
     pub host: HostConfig,
     #[serde(default)]
     pub credit: CreditConfig,
+    #[serde(default)]
+    pub health: HealthConfig,
 }
 impl Config {
     pub fn load(path: &str) -> Result<Self, String> {
@@ -106,6 +108,12 @@ impl Config {
         {
             return Err("invalid [credit] parameters: audio_h_per_byte must be 0..=8, alpha_bits 20..=40".into());
         }
+        if !c.credit.guitar_h_per_byte.is_finite() || !(0.0..=8.0).contains(&c.credit.guitar_h_per_byte) {
+            return Err("invalid [credit] guitar_h_per_byte: must be 0..=8 (0 = uncredited)".into());
+        }
+        if c.health.auto_reset_seconds != 0 && !(5..=3600).contains(&c.health.auto_reset_seconds) {
+            return Err("invalid [health] auto_reset_seconds: 0 (off) or 5..=3600".into());
+        }
         Ok(c)
     }
 }
@@ -172,14 +180,34 @@ impl Default for HostConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct CreditConfig {
     pub audio_h_per_byte: f64,
+    /// Applies to every guitar-* UDP stream. Leave 0.0 until the guitar streams have
+    /// their own SP 800-90B ea_non_iid + ea_restart assessment from raw dumps.
+    pub guitar_h_per_byte: f64,
     pub alpha_bits: f64,
 }
 impl Default for CreditConfig {
     fn default() -> Self {
         Self {
             audio_h_per_byte: 0.0,
+            guitar_h_per_byte: 0.0,
             alpha_bits: 30.0,
         }
+    }
+}
+
+/// Quarantine recovery. A quarantined source admits 0 bytes; after this many
+/// seconds it is reset automatically and must re-warm (1024 bytes) before credit.
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HealthConfig {
+    /// 0 disables automatic recovery (manual POST /api/reset only).
+    pub auto_reset_seconds: u64,
+    /// Also auto-reset sources that carry SP 800-90B credit (audio, credited guitars).
+    pub auto_reset_credited: bool,
+}
+impl Default for HealthConfig {
+    fn default() -> Self {
+        Self { auto_reset_seconds: 30, auto_reset_credited: false }
     }
 }
 

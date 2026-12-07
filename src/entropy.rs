@@ -29,6 +29,10 @@ pub struct Source {
     pub assessed_h: f64,
     pub effective_h: f64,
     pub credited_bits: f64,
+    /// Times this source recovered automatically from quarantine ([health] auto_reset_seconds).
+    pub auto_resets: u64,
+    #[serde(skip)]
+    quarantined_at: Option<u64>,
     #[serde(skip)]
     alpha_bits: f64,
     #[serde(skip)]
@@ -87,6 +91,10 @@ pub struct Engine {
     pub independence: crate::independence::IndependenceMonitor,
     pub kat_report: Option<crate::kat::KatReport>,
     pub attack_report: Option<crate::attack::SelfAttackReport>,
+    /// Seconds before a quarantined source is reset automatically; 0 = manual only.
+    pub auto_reset_secs: u64,
+    /// Whether auto-reset also applies to SP 800-90B credited sources.
+    pub auto_reset_credited: bool,
     all_inputs: ByteWindow,
     stream_inputs: ByteWindow,
     pool_state: ByteWindow,
@@ -115,6 +123,8 @@ impl Engine {
             independence: Default::default(),
             kat_report: None,
             attack_report: None,
+            auto_reset_secs: 0,
+            auto_reset_credited: false,
             all_inputs: ByteWindow::default(),
             pool_state: ByteWindow::default(),
             mix_rate: RateWindow::default(),
@@ -140,6 +150,8 @@ impl Engine {
                 assessed_h: 0.0,
                 effective_h: 0.0,
                 credited_bits: 0.0,
+                auto_resets: 0,
+                quarantined_at: None,
                 alpha_bits: 30.0,
                 health: Arc::new(Mutex::new(Health::default())),
                 input: ByteWindow::default(),
@@ -172,7 +184,28 @@ impl Engine {
             return;
         };
         s.last_seen = Some(now());
+        // Fully warmed up and passing health tests: eligible for SP 800-90B credit.
+        let mut warmed = true;
         if test {
+            // Automatic quarantine recovery: after the cooldown, the source gets fresh
+            // health state and must pass the full 1024-byte warmup again before credit.
+            if let Some(at) = s.quarantined_at {
+                let allowed = self.auto_reset_secs > 0
+                    && (s.assessed_h <= 0.0 || self.auto_reset_credited);
+                if allowed && now().saturating_sub(at) >= self.auto_reset_secs {
+                    s.health = Arc::new(Mutex::new(if s.assessed_h > 0.0 {
+                        Health::new_90b(s.assessed_h, s.alpha_bits)
+                    } else {
+                        Health::default()
+                    }));
+                    s.quarantined_at = None;
+                    s.auto_resets += 1;
+                    s.last_error = Some(format!(
+                        "auto-reset after {}s quarantine; re-warming",
+                        self.auto_reset_secs
+                    ));
+                }
+            }
             let result = s.health.lock().unwrap().check(bytes);
             match result {
                 Err(e) => {
@@ -180,18 +213,25 @@ impl Engine {
                     s.effective_h = 0.0;
                     s.rejected_packets += 1;
                     s.last_error = Some(e.into());
+                    if s.quarantined_at.is_none() {
+                        s.quarantined_at = Some(now());
+                    }
                     return;
                 }
-                Ok(false) => {
-                    s.status = "warming up".into();
-                    return;
-                }
+                // Warming up: the bytes passed RCT/APT so far, so they still enter the
+                // pool, but they earn 0 credited bits until warmup completes.
+                Ok(false) => warmed = false,
                 Ok(true) => {}
             }
         }
         s.accepted_bytes += bytes.len() as u64;
-        s.status = "active".into();
-        s.last_error = None;
+        if warmed {
+            s.status = "active".into();
+            s.last_error = None;
+        } else {
+            s.status = "warming up".into();
+            s.effective_h = 0.0;
+        }
         // Statistics keep byte counts only, never the bytes that entered the pool.
         let t = now();
         s.input.push(bytes);
@@ -206,7 +246,7 @@ impl Engine {
         if test {
             self.stream_inputs.push(bytes);
         }
-        if s.assessed_h > 0.0 {
+        if warmed && s.assessed_h > 0.0 {
             if let Some(win) = s.input.last {
                 let eff = s.assessed_h.min(win.mcv_bits_per_byte).max(0.0);
                 s.effective_h = round3(eff);
@@ -306,6 +346,7 @@ impl Engine {
             return Err("only supplemental input health can be reset".into());
         }
         s.health = Arc::new(Mutex::new(if s.assessed_h > 0.0 { Health::new_90b(s.assessed_h, s.alpha_bits) } else { Health::default() }));
+        s.quarantined_at = None;
         s.effective_h = 0.0;
         s.status = "waiting".into();
         s.last_error = None;
@@ -686,7 +727,7 @@ pub fn record_ledger_event(
         verified: false,
     };
     entry.verified = crate::ledger::verify_entry(&entry, seq, &prev_hash, Some(&ledger_key.public_hex));
-    e.ledger.append(entry.clone());
+    e.ledger.append(entry.clone())?;
     Ok((entry, minted))
 }
 
@@ -898,6 +939,50 @@ mod tests {
         assert_eq!(e.sources["audio"].status, "quarantined");
         assert_eq!(e.sources["audio"].effective_h, 0.0);
         assert_eq!(e.total_credited_bits, before);
+    }
+    #[test]
+    fn warmup_bytes_mix_uncredited_and_auto_reset_recovers() {
+        let mut e = Engine::new().unwrap();
+        e.register("guitar-1", "test", "waiting");
+        let varied: Vec<u8> = (0..512u32).map(|n| (n.wrapping_mul(97) % 251) as u8).collect();
+        let mixes = e.pool_state.n;
+        e.ingest("guitar-1", &varied, true);
+        // Warming up: bytes passed RCT/APT so far, so they are mixed, but not credited.
+        assert_eq!(e.sources["guitar-1"].status, "warming up");
+        assert_eq!(e.sources["guitar-1"].accepted_bytes, 512);
+        assert_eq!(e.pool_state.n, mixes + 64);
+        assert_eq!(e.total_credited_bits, 0.0);
+        // Quarantine latches while auto-reset is off.
+        e.ingest("guitar-1", &[9u8; 64], true);
+        assert_eq!(e.sources["guitar-1"].status, "quarantined");
+        e.ingest("guitar-1", &varied, true);
+        assert_eq!(e.sources["guitar-1"].status, "quarantined");
+        assert_eq!(e.sources["guitar-1"].accepted_bytes, 512);
+        // Auto-reset on: before the cooldown it stays quarantined, after it recovers.
+        e.auto_reset_secs = 30;
+        e.ingest("guitar-1", &varied, true);
+        assert_eq!(e.sources["guitar-1"].status, "quarantined");
+        e.sources.get_mut("guitar-1").unwrap().quarantined_at = Some(now() - 31);
+        e.ingest("guitar-1", &varied, true);
+        assert_eq!(e.sources["guitar-1"].status, "warming up");
+        assert_eq!(e.sources["guitar-1"].auto_resets, 1);
+        assert_eq!(e.sources["guitar-1"].accepted_bytes, 1024);
+    }
+    #[test]
+    fn credited_sources_auto_reset_only_when_allowed() {
+        let mut e = Engine::new().unwrap();
+        e.register("audio", "PCM2902", "waiting");
+        e.configure_credit("audio", 2.0, 30.0);
+        e.auto_reset_secs = 30;
+        e.ingest("audio", &[0u8; 64], true);
+        assert_eq!(e.sources["audio"].status, "quarantined");
+        e.sources.get_mut("audio").unwrap().quarantined_at = Some(now() - 31);
+        let varied: Vec<u8> = (0..512u32).map(|n| (n.wrapping_mul(97) % 251) as u8).collect();
+        e.ingest("audio", &varied, true);
+        assert_eq!(e.sources["audio"].status, "quarantined");
+        e.auto_reset_credited = true;
+        e.ingest("audio", &varied, true);
+        assert_eq!(e.sources["audio"].status, "warming up");
     }
     #[test]
     fn quarantined_input_cannot_enter_pool() {

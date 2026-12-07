@@ -280,7 +280,7 @@ def build_reading_embed(
         e.set_footer(text="Aoi Midori")
         return e
 
-    ver = st.get("version", "0.7.0")
+    ver = st.get("version", "0.8.0")
     up = _fmt_uptime(st.get("started"))
     pool = st.get("pool") or {}
     ideal = pool.get("ideal_uniform") or {}
@@ -481,7 +481,7 @@ def build_sources_embed(st: Optional[Dict[str, Any]]) -> discord.Embed:
     e.add_field(name="🎶 Active & Observed Sources", value="```\n" + "\n".join(rows) + "\n```", inline=False)
     if quarantined:
         e.add_field(name="🔒 Quarantined", value=", ".join(f"`{q}`" for q in quarantined), inline=False)
-    ver = st.get("version", "0.7.0")
+    ver = st.get("version", "0.8.0")
     e.set_footer(text=f"Aoi Midori · aoi-harvest v{ver} · up {_fmt_uptime(st.get('started'))}")
     return e
 
@@ -573,7 +573,7 @@ def build_audit_embed(data: Optional[Dict[str, Any]]) -> discord.Embed:
         rng = co.get("rngtest_fips140") or {}
         dh = co.get("dieharder") or {}
         e.add_field(
-            name=f"🌊 Conditioned Output Pipeline ({_fmt_bytes(co.get('bytes'))} from /api/random)",
+            name=f"🌊 Conditioned Output Pipeline ({_fmt_bytes(co.get('bytes'))} from /api/audit-stream)",
             value=(
                 f"**ent:** H `{ent_d.get('entropy_bits_per_byte', '-')}` bits/B · χ² `{ent_d.get('chi_square', '-')}` · "
                 f"mean `{ent_d.get('mean', '-')}` · corr `{ent_d.get('serial_correlation', '-')}`\n"

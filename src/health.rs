@@ -83,7 +83,7 @@ impl Health {
 
     pub fn check(&mut self, bytes: &[u8]) -> Result<bool, &'static str> {
         if self.failed {
-            return Err("quarantined; explicit reset required");
+            return Err("quarantined; waiting for auto-reset or manual reset");
         }
         for &b in bytes {
             // SP 800-90B Section 4.4.1 Repetition Count Test (RCT)
@@ -112,6 +112,10 @@ impl Health {
 
             // For 90B calibrated sources check exact Section 4.4.2 reference symbol count;
             // also check max-symbol proportion so any biased non-initial symbol is caught.
+            // The extra all-symbol check is stricter than 90B, so its false-alarm rate is a
+            // union over symbols: roughly 2^H x alpha in the worst case (only 2^H symbols
+            // can reach probability 2^-H), about 4x of 2^-30 at H = 2. Revisit before
+            // calibrating a source at high H (e.g. H >= 6).
             let apt_trip = if self.calibrated_90b {
                 self.apt_ref_count >= self.apt_cutoff || (self.count[b as usize] as usize) >= self.apt_cutoff
             } else {
@@ -138,7 +142,10 @@ pub fn rct_cutoff_90b(h_per_byte: f64, alpha_bits: f64) -> usize {
     1 + (alpha_bits / h_per_byte).ceil() as usize
 }
 
-/// NIST SP 800-90B Section 4.4.2: C = 1 + CRITBINOM(W - 1, p, 1 - alpha).
+/// NIST SP 800-90B (final, Jan 2018) Section 4.4.2: C = 1 + CRITBINOM(W, 2^-H, 1 - alpha),
+/// with W = 512 for non-binary samples. The count B includes the reference sample itself,
+/// which is why the binomial uses W trials, not W - 1. These values reproduce Table 2 of
+/// SP 800-90B exactly (H=1: 311, H=2: 177, H=4: 62, H=8: 13 at alpha = 2^-20).
 /// Uses log-space binomial PMF accumulation for numerical stability at small alpha.
 pub fn apt_cutoff_90b(window: usize, p: f64, alpha: f64) -> usize {
     let n = window;

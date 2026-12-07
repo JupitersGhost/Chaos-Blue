@@ -42,4 +42,14 @@ stddev_db = 3.0
 # ea_restart passed, configured conservatively as 2.0 (RCT 16 / APT 190 at alpha 2^-30).
 [credit]
 audio_h_per_byte = 0.0
+# Guitar (guitar-*) UDP streams: 0.0 = uncredited. Set only after an SP 800-90B
+# ea_non_iid + ea_restart assessment of the guitars' raw, pre-conditioning bytes.
+guitar_h_per_byte = 0.0
 alpha_bits = 30.0
+
+[health]
+# Quarantined sources recover automatically after this many seconds (0 = manual reset only)
+# and must pass the full 1024-byte warmup again before earning credit.
+auto_reset_seconds = 30
+# Also auto-recover SP 800-90B credited sources (audio, credited guitars).
+auto_reset_credited = false

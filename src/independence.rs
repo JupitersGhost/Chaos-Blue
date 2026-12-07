@@ -38,6 +38,9 @@ impl IndependenceMonitor {
             return;
         }
         // Use the first byte's top 2 bits (0..3) as a single representative sample for second `t`.
+        // Known limit: this is a fast online screen. It cannot see coupling confined to
+        // lower bits or later bytes of a packet (XOR-folding the packet would hide partial
+        // coupling instead); offline tests on raw dumps remain the real check.
         let bin = bytes[0] >> 6;
         let map = self.buckets.entry(source.to_string()).or_default();
         map.insert(t, bin);

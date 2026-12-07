@@ -91,7 +91,15 @@ pub struct LedgerKey {
 
 impl LedgerKey {
     pub fn from_seed(seed: [u8; 32]) -> Self {
-        let seed = Zeroizing::new(seed);
+        let mut seed = seed;
+        let key = Self::from_seed_ref(&seed);
+        seed.zeroize();
+        key
+    }
+
+    /// Builds the key from a borrowed seed so callers can keep it in zeroizing storage.
+    pub fn from_seed_ref(seed_in: &[u8; 32]) -> Self {
+        let seed = Zeroizing::new(*seed_in);
         let dsa_seed = Zeroizing::new(ml_dsa::Seed::try_from(&seed[..]).expect("32-byte seed"));
         let signer = SigningKey::<MlDsa87>::from_seed(&dsa_seed);
         let vk_bytes = signer.verifying_key().encode();
@@ -108,14 +116,25 @@ impl LedgerKey {
         {
             let home = std::env::var_os("HOME")
                 .ok_or("HOME required for persistent ledger-key; run as service user")?;
-            let dir = std::path::PathBuf::from(home).join(".config").join("aoi-harvest");
-            Self::load_or_create_in(&dir)
+            let home = std::path::PathBuf::from(home);
+            // Same ownership/permission checks as the API token (server::pairing_token).
+            crate::server::check_owned_directory(&home, false)?;
+            let config = home.join(".config");
+            if !config.exists() {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(0o700).create(&config).map_err(|e| e.to_string())?;
+            }
+            crate::server::check_owned_directory(&config, false)?;
+            let dir = config.join("aoi-harvest");
+            let key = Self::load_or_create_in(&dir)?;
+            crate::server::check_owned_directory(&dir, true)?;
+            Ok(key)
         }
         #[cfg(not(unix))]
         {
-            let mut seed = [0u8; 32];
-            getrandom::getrandom(&mut seed).map_err(|e| e.to_string())?;
-            Ok(Self::from_seed(seed))
+            let mut seed = Zeroizing::new([0u8; 32]);
+            getrandom::getrandom(&mut *seed).map_err(|e| e.to_string())?;
+            Ok(Self::from_seed_ref(&seed))
         }
     }
 
@@ -166,9 +185,9 @@ impl LedgerKey {
         if raw.len() != 32 {
             return Err("ledger-key must be 32 bytes (64 hex chars)".into());
         }
-        let mut seed = [0u8; 32];
+        let mut seed = Zeroizing::new([0u8; 32]);
         seed.copy_from_slice(&raw);
-        Ok(Self::from_seed(seed))
+        Ok(Self::from_seed_ref(&seed))
     }
 
     pub fn sign(&self, payload_json: &str) -> Result<String, String> {
@@ -403,12 +422,13 @@ fn seal_v2(secret: &[u8], pass: &str, public: &[u8]) -> Result<Vec<u8>, String> 
     seal_with_magic(b"AOIVLT02", secret, pass, public)
 }
 
-pub fn verify_file(path: &str) -> Result<(), String> {
+/// Returns Ok(true) for a dual-signed aoi-public-v2 bundle, Ok(false) for legacy v1.
+pub fn verify_file(path: &str) -> Result<bool, String> {
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
     verify(&bytes)
 }
 
-fn verify(bytes: &[u8]) -> Result<(), String> {
+fn verify(bytes: &[u8]) -> Result<bool, String> {
     let b: PublicBundle = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if b.format != "aoi-public-v1" && b.format != "aoi-public-v2" {
         return Err("unsupported bundle format".into());
@@ -424,6 +444,13 @@ fn verify(bytes: &[u8]) -> Result<(), String> {
         serde_json::from_str(&b.signed_json).map_err(|e| e.to_string())?;
     if record["signer_public_hex"] != b.signer_public_hex {
         return Err("signer mismatch".into());
+    }
+    // The outer `format` label is not signed. Decide from the ML-DSA-signed record
+    // whether SLH-DSA is required, so a v2 bundle relabelled as v1 cannot drop it.
+    let signed_v2 = record.get("slh_dsa_public_hex").is_some()
+        || record["version"].as_u64().is_some_and(|v| v >= 2);
+    if signed_v2 && b.format != "aoi-public-v2" {
+        return Err("format downgrade rejected: signed record is v2 but bundle is not labelled aoi-public-v2".into());
     }
     if b.format == "aoi-public-v2" {
         let slh_pk_hex = b.slh_dsa_public_hex.as_deref().ok_or("missing slh_dsa_public_hex")?;
@@ -445,11 +472,12 @@ fn verify(bytes: &[u8]) -> Result<(), String> {
             return Err("SLH-DSA-SHAKE-256f signature verification failed".into());
         }
     }
-    Ok(())
+    Ok(b.format == "aoi-public-v2")
 }
 
 /// Check a saved vault against its public bundle without exposing private bytes.
-pub fn check_vault(public_path: &str, vault_path: &str, pass: &str) -> Result<(), String> {
+/// Returns Ok(true) when all three v2 seeds were checked, Ok(false) for legacy v1.
+pub fn check_vault(public_path: &str, vault_path: &str, pass: &str) -> Result<bool, String> {
     let public = fs::read(public_path).map_err(|e| e.to_string())?;
     verify(&public)?;
     let vault = fs::read(vault_path).map_err(|e| e.to_string())?;
@@ -496,7 +524,7 @@ pub fn check_vault(public_path: &str, vault_path: &str, pass: &str) -> Result<()
             return Err("SLH-DSA vault/public key mismatch".into());
         }
     }
-    Ok(())
+    Ok(is_v2)
 }
 
 #[cfg(test)]
@@ -562,5 +590,24 @@ mod tests {
         b.signed_json.push(' ');
         assert!(verify(&serde_json::to_vec(&b).unwrap()).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn v2_bundle_relabelled_v1_is_rejected() {
+        let mut e = crate::entropy::Engine::new().unwrap();
+        e.register("os", "OS", "active");
+        let engine = std::sync::Arc::new(std::sync::Mutex::new(e));
+        let dir = std::env::temp_dir().join(format!("aoi-downgrade-{}-{}", std::process::id(), now()));
+        fs::create_dir_all(&dir).unwrap();
+        let result = mint(&engine, &dir, "a sufficiently long test passphrase").unwrap();
+        let path = Path::new(result["directory"].as_str().unwrap()).join("public.json");
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(verify(&bytes), Ok(true));
+        let mut b: PublicBundle = serde_json::from_slice(&bytes).unwrap();
+        b.format = "aoi-public-v1".into();
+        b.slh_dsa_public_hex = None;
+        b.slh_dsa_signature_hex = None;
+        let err = verify(&serde_json::to_vec(&b).unwrap()).unwrap_err();
+        assert!(err.contains("downgrade"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -6,6 +6,23 @@ import json
 import os
 import sys
 import urllib.request
+from pathlib import Path
+
+
+def default_url() -> str:
+    """AOI_URL if set, else the http address in aoi.toml next to this file, else loopback."""
+    env_url = os.environ.get("AOI_URL", "").strip()
+    if env_url:
+        return env_url
+    cfg = Path(__file__).resolve().parent / "aoi.toml"
+    if cfg.is_file():
+        for line in cfg.read_text(encoding="utf-8").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key.strip() == "http":
+                value = value.strip().strip('"').strip("'")
+                if value:
+                    return value if value.startswith(("http://", "https://")) else "http://" + value
+    return "http://127.0.0.1:8787"
 
 
 def esp32_packet(key: bytes, sequence: int, sample: bytes) -> bytes:
@@ -21,7 +38,7 @@ def call(command, source=None):
     if command not in ("status", "pool", "ledger", "random", "mint", "crystallize", "reset"):
         raise ValueError("command must be status, pool, ledger, random, mint, crystallize or reset")
     body = None if command in ("status", "pool", "ledger") else json.dumps({"source": source} if command == "reset" else {}).encode()
-    req = urllib.request.Request(os.environ.get("AOI_URL", "http://127.0.0.1:8787") + "/api/" + command,
+    req = urllib.request.Request(default_url().rstrip("/") + "/api/" + command,
         data=body, headers={"Authorization": "Bearer " + os.environ["AOI_API_TOKEN"], "Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=30) as response:
         return json.load(response)

@@ -39,8 +39,12 @@ fn run() -> Result<(), String> {
     }
     if args.get(1).map(String::as_str) == Some("verify") {
         let path = args.get(2).ok_or("usage: aoi-harvest verify public.json")?;
-        pqc::verify_file(path)?;
-        println!("ML-DSA-87 signature verified");
+        let v2 = pqc::verify_file(path)?;
+        println!("{}", if v2 {
+            "ML-DSA-87 and SLH-DSA-SHAKE-256f signatures verified (aoi-public-v2)"
+        } else {
+            "ML-DSA-87 signature verified (legacy aoi-public-v1)"
+        });
         return Ok(());
     }
     if args.get(1).map(String::as_str) == Some("check-vault") {
@@ -53,12 +57,18 @@ fn run() -> Result<(), String> {
         let pass = zeroize::Zeroizing::new(
             std::env::var("AOI_VAULT_PASSPHRASE").map_err(|_| "AOI_VAULT_PASSPHRASE required")?,
         );
-        pqc::check_vault(public, vault, &pass)?;
-        println!("Vault authenticated; both private seeds match their public keys");
+        let v2 = pqc::check_vault(public, vault, &pass)?;
+        println!("{}", if v2 {
+            "Vault authenticated; all three private seeds (ML-DSA-87, ML-KEM-1024, SLH-DSA-SHAKE-256f) match their public keys"
+        } else {
+            "Vault authenticated; both private seeds (ML-DSA-87, ML-KEM-1024) match their public keys"
+        });
         return Ok(());
     }
     let c = config::Config::load(args.get(1).map(String::as_str).unwrap_or("aoi.toml"))?;
     let mut e = entropy::Engine::new()?;
+    e.auto_reset_secs = c.health.auto_reset_seconds;
+    e.auto_reset_credited = c.health.auto_reset_credited;
     let ledger_key = std::sync::Arc::new(pqc::LedgerKey::load_or_create_default()?);
     e.ledger = ledger::GuitarLedger::load(c.guitar_ledger.clone(), Some(ledger_key));
     e.register(

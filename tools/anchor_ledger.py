@@ -124,21 +124,57 @@ def fetch_head_from_file(ledger_file: str, verifier_bin: str, expected_fp: str |
         err = (proc.stderr or proc.stdout).strip()
         raise RuntimeError(f"verify-ledger failed: {err}")
     summary = json.loads(proc.stdout)
-    # Read last non-empty line for event metadata
-    last_entry = {}
-    for line in pathlib.Path(ledger_file).read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            last_entry = json.loads(line)
+    # head_event comes from the same verified pass as head_seq/head_hash (no re-read race).
     return {
         "seq": int(summary["head_seq"]),
         "entry_hash": str(summary["head_hash"]),
         "ledger_key_fingerprint": str(summary.get("signer_fingerprint") or ""),
         "chain_verified": bool(summary.get("chain_verified")),
-        "event": str(last_entry.get("event") or ""),
+        "event": str(summary.get("head_event") or ""),
         "key_id": summary.get("head_key_id"),
         "entry_timestamp": int(summary.get("head_timestamp") or 0),
         "source": ledger_file,
     }
+
+
+def check_ancestry_in_file(ledger_file: str, prev_seq: int, prev_hash: str) -> str:
+    """Confirm the previously anchored entry is still in the (already verified) chain.
+
+    Entries are append-only, so a concurrent append cannot change entry #prev_seq.
+    Returns "verified" or raises on a rewritten history.
+    """
+    for line in pathlib.Path(ledger_file).read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        entry = json.loads(line)
+        if int(entry.get("seq", -1)) == prev_seq:
+            if str(entry.get("entry_hash")) != prev_hash:
+                raise RuntimeError(
+                    f"HISTORY REWRITE DETECTED at anchored seq=#{prev_seq}: "
+                    f"anchored={prev_hash[:16]} vs file={str(entry.get('entry_hash'))[:16]}"
+                )
+            return "verified"
+    raise RuntimeError(f"HISTORY REWRITE DETECTED: anchored seq=#{prev_seq} missing from {ledger_file}")
+
+
+def check_ancestry_via_api(base_url: str, token: str, prev_seq: int, prev_hash: str) -> str:
+    """The API serves the newest 50 entries; check the anchored one when it is in range."""
+    req = urllib.request.Request(
+        base_url.rstrip("/") + "/api/ledger",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        entries = json.loads(resp.read().decode("utf-8")).get("entries") or []
+    for entry in entries:
+        if int(entry.get("seq", -1)) == prev_seq:
+            if str(entry.get("entry_hash")) != prev_hash:
+                raise RuntimeError(
+                    f"HISTORY REWRITE DETECTED at anchored seq=#{prev_seq}: "
+                    f"anchored={prev_hash[:16]} vs live={str(entry.get('entry_hash'))[:16]}"
+                )
+            return "verified"
+    return "not checked (anchored entry is older than the 50 entries the API serves; use --ledger-file)"
 
 
 def read_last_anchor(anchor_log: pathlib.Path) -> dict | None:
@@ -182,16 +218,26 @@ def sync_git_repo(repo_dir: pathlib.Path, anchor_log: pathlib.Path, checkpoint: 
     return {"git_repo": str(repo_dir), "committed": commit.returncode == 0, "pushed": pushed}
 
 
-def stamp_opentimestamps(anchor_log: pathlib.Path) -> dict:
+def stamp_opentimestamps(anchor_log: pathlib.Path, checkpoint: dict) -> dict:
+    """Stamp a per-checkpoint snapshot of the log.
+
+    `ots stamp` refuses to overwrite an existing .ots proof, and a proof of the growing
+    log would stop matching after the next append. A frozen copy per checkpoint fixes both.
+    """
     ots_bin = shutil.which("ots")
     if not ots_bin:
         return {"ots_stamped": False, "note": "ots CLI not installed on PATH"}
+    snap_dir = anchor_log.parent / "ots-checkpoints"
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    snapshot = snap_dir / f"anchor-seq-{checkpoint['seq']}-{checkpoint['anchored_at']}.jsonl"
+    shutil.copyfile(anchor_log, snapshot)
     proc = subprocess.run(
-        [ots_bin, "stamp", str(anchor_log)], capture_output=True, text=True, check=False
+        [ots_bin, "stamp", str(snapshot)], capture_output=True, text=True, check=False
     )
     return {
         "ots_stamped": proc.returncode == 0,
-        "proof_path": str(anchor_log) + ".ots",
+        "stamped_file": str(snapshot),
+        "proof_path": str(snapshot) + ".ots",
         "detail": (proc.stdout or proc.stderr).strip(),
     }
 
@@ -240,6 +286,7 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
+        token = None
         if args.ledger_file:
             head = fetch_head_from_file(args.ledger_file, args.verifier_bin, args.expected_fp)
         else:
@@ -289,6 +336,13 @@ def main() -> int:
                 )
                 return 0
 
+        ancestry = "first anchor"
+        if prev is not None:
+            if args.ledger_file:
+                ancestry = check_ancestry_in_file(args.ledger_file, prev_seq, prev_hash)
+            else:
+                ancestry = check_ancestry_via_api(args.url, token, prev_seq, prev_hash)
+
         checkpoint = {
             "schema": "aoi-transparency-anchor/v1",
             "anchored_at": int(time.time()),
@@ -305,6 +359,7 @@ def main() -> int:
         result = {
             "status": "anchored",
             "anchor_log": str(anchor_log),
+            "previous_anchor_still_in_chain": ancestry,
             "checkpoint": checkpoint,
         }
         if args.git_repo:
@@ -312,7 +367,7 @@ def main() -> int:
                 pathlib.Path(args.git_repo), anchor_log, checkpoint, args.git_push
             )
         if args.ots:
-            result["opentimestamps"] = stamp_opentimestamps(anchor_log)
+            result["opentimestamps"] = stamp_opentimestamps(anchor_log, checkpoint)
 
         print(json.dumps(result, indent=2))
         return 0

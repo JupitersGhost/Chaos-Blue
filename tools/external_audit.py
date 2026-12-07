@@ -2,7 +2,7 @@
 """
 external_audit.py - External randomness & SP 800-90B reference-tool audit for aoi-harvest.
 Runs outside the Rust daemon:
-  1. Pulls 1 MiB of live conditioned output from POST /api/random and runs:
+  1. Pulls 1 MiB of live conditioned output from GET /api/audit-stream and runs:
      - ent (entropy, chi-square, mean, Monte Carlo pi, serial correlation)
      - rngtest (FIPS 140-2 20,000-bit blocks)
      - dieharder (tests sized to fit 1 MiB with 0 rewinds; rewinds explicitly detected & flagged)

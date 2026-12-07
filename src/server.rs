@@ -16,6 +16,9 @@ pub fn serve(c: Config, engine: Shared) -> Result<(), String> {
     let server = Server::http(c.http).map_err(|e| e.to_string())?;
     println!("Aoi dashboard: {}\nPair this browser once using: aoi-harvest pairing-token\nRun that command as the same Unix user and with the same environment as this service.", origin);
     let mut last_mint: Option<Instant> = None;
+    // Birth certificate cache: rescanning vaults/ and re-verifying both signatures
+    // only when the vault directory or the mint counter changes.
+    let mut cert_cache: Option<(CertKey, serde_json::Value)> = None;
     for mut request in server.incoming_requests() {
         // Reject DNS rebinding and all browser origins except the exact local service.
         let host_ok = header(&request, "Host") == Some(c.http.to_string().as_str());
@@ -69,12 +72,19 @@ pub fn serve(c: Config, engine: Shared) -> Result<(), String> {
             reply_cookie(request, 200, "application/json", r#"{"logged_out":true}"#.into(), Some(session_cookie(&cookie_name, "", 0)));
             continue;
         }
-        if request.method() == &Method::Get && request.url().starts_with("/api/audit-stream") {
-            let requested = request
-                .url()
-                .split_once("?bytes=")
-                .and_then(|(_, v)| v.parse::<usize>().ok())
-                .unwrap_or(5 * 1024 * 1024);
+        let (url_path, url_query) = match request.url().split_once('?') {
+            Some((p, q)) => (p.to_string(), Some(q.to_string())),
+            None => (request.url().to_string(), None),
+        };
+        if request.method() == &Method::Get && url_path == "/api/audit-stream" {
+            let requested = match url_query.as_deref() {
+                None => Some(5 * 1024 * 1024),
+                Some(q) => q.strip_prefix("bytes=").and_then(|v| v.parse::<usize>().ok()),
+            };
+            let Some(requested) = requested else {
+                reply(request, 400, "application/json", r#"{"error":"query must be ?bytes=N"}"#.into());
+                continue;
+            };
             // Generate in 64 KiB chunks so the engine lock is never held for long.
             if requested == 0 || requested > 16 * 1024 * 1024 || requested % 64 != 0 {
                 reply(request, 400, "application/json", r#"{"error":"bytes must be multiple of 64 in 64..=16777216"}"#.into());
@@ -105,7 +115,17 @@ pub fn serve(c: Config, engine: Shared) -> Result<(), String> {
             (&Method::Get, "/api/pool") => Ok(engine.lock().unwrap().pool_detail()),
             (&Method::Get, "/api/chaosfield") => Ok(engine.lock().unwrap().chaosfield.detail()),
             (&Method::Get, "/api/ledger") => Ok(engine.lock().unwrap().ledger.detail()),
-            (&Method::Get, "/api/birth-certificate") => Ok(latest_birth_certificate(c.export_dir.as_deref(), &engine)),
+            (&Method::Get, "/api/birth-certificate") => {
+                let key = cert_key(c.export_dir.as_deref(), &engine);
+                match cert_cache.as_ref() {
+                    Some((k, v)) if *k == key => Ok(v.clone()),
+                    _ => {
+                        let v = latest_birth_certificate(c.export_dir.as_deref(), &engine);
+                        cert_cache = Some((key, v.clone()));
+                        Ok(v)
+                    }
+                }
+            }
             (&Method::Get, "/api/kat") => {
                 let rep = engine.lock().unwrap().kat_report.clone().unwrap_or_else(crate::kat::run_all);
                 Ok(serde_json::to_value(rep).unwrap_or_default())
@@ -142,7 +162,9 @@ pub fn serve(c: Config, engine: Shared) -> Result<(), String> {
                 .output(b"api/random")
                 .map(|b| serde_json::json!({"bytes":64,"hex":hex::encode(&*b)})),
             (&Method::Post, "/api/crystallize") => {
-                if last_mint.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+                if c.export_dir.is_none() || pass.len() < 16 {
+                    Err("minting disabled: set export_dir and AOI_VAULT_PASSPHRASE (16+ characters) to crystallize".into())
+                } else if last_mint.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
                     Err("crystallize cooldown: 2 seconds".into())
                 } else {
                     last_mint = Some(Instant::now());
@@ -282,8 +304,8 @@ fn latest_birth_certificate(
     let key_id = inner["id"].as_str().unwrap_or("").to_string();
     let (sealed_seq, sealed_hash, sealed_verified) = {
         let eng = engine.lock().unwrap();
-        match eng.ledger.find_by_key_id(&key_id) {
-            Some(le) => (Some(le.seq), Some(le.entry_hash.clone()), Some(le.verified)),
+        match eng.ledger.seal_for_key_id(&key_id) {
+            Some((seq, hash, verified)) => (Some(seq), Some(hash), Some(verified)),
             None => (None, None, None),
         }
     };
@@ -305,6 +327,20 @@ fn latest_birth_certificate(
         "sealed_ledger_verified": sealed_verified,
         "birth_certificate": inner.get("birth_certificate").cloned().unwrap_or(serde_json::Value::Null),
     })
+}
+
+/// Changes whenever a vault directory is added/removed, a mint completes, or a
+/// ledger entry is appended (a seal may land just after its vault is written).
+#[derive(PartialEq)]
+struct CertKey {
+    dir_modified: Option<std::time::SystemTime>,
+    mints: u64,
+    ledger_entries: u64,
+}
+fn cert_key(export_dir: Option<&std::path::Path>, engine: &Shared) -> CertKey {
+    let dir_modified = export_dir.and_then(|d| std::fs::metadata(d).ok()).and_then(|m| m.modified().ok());
+    let e = engine.lock().unwrap();
+    CertKey { dir_modified, mints: e.mints, ledger_entries: e.ledger.total_entries }
 }
 
 fn header<'a>(r: &'a Request, name: &'static str) -> Option<&'a str> {
@@ -369,7 +405,7 @@ fn validate_token(value: &str) -> Result<(), String> {
     } else { Ok(()) }
 }
 #[cfg(unix)]
-fn check_owned_directory(path: &std::path::Path, private: bool) -> Result<(), String> {
+pub(crate) fn check_owned_directory(path: &std::path::Path, private: bool) -> Result<(), String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     // SAFETY: geteuid has no arguments or memory preconditions.

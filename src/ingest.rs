@@ -54,6 +54,9 @@ pub fn start(c: &Config, engine: &Shared) {
             &format!("GuitaRNG UDP port {port}; unauthenticated supplemental bytes"),
             "waiting",
         );
+        if c.credit.guitar_h_per_byte > 0.0 {
+            engine.lock().unwrap().configure_credit(&name, c.credit.guitar_h_per_byte, c.credit.alpha_bits);
+        }
         spawn_udp(SocketAddr::new(c.udp_ip, *port), name, engine.clone(), None);
     }
     engine.lock().unwrap().register(
@@ -147,6 +150,47 @@ fn serial_flush_rx(file: &std::fs::File) {
 #[cfg(not(target_os = "linux"))]
 fn serial_flush_rx(_file: &std::fs::File) {}
 
+/// Equivalent of `stty 115200 raw -echo -hupcl min 0 time 10`, applied directly to the
+/// already-open tty instead of spawning stty (which reopens the port) every attempt.
+#[cfg(target_os = "linux")]
+fn serial_configure(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let fd = file.as_raw_fd();
+    // SAFETY: termios is plain data; tcgetattr fills it for a valid tty fd.
+    unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(fd, &mut t) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // stty "raw" + "-echo"
+        t.c_iflag &= !(libc::IGNBRK | libc::BRKINT | libc::IGNPAR | libc::PARMRK | libc::INPCK
+            | libc::ISTRIP | libc::INLCR | libc::IGNCR | libc::ICRNL | libc::IXON | libc::IXOFF
+            | libc::IXANY | libc::IMAXBEL | libc::IUCLC);
+        t.c_oflag &= !libc::OPOST;
+        t.c_lflag &= !(libc::ICANON | libc::ISIG | libc::IEXTEN | libc::ECHO | libc::ECHOE
+            | libc::ECHOK | libc::ECHONL | libc::XCASE);
+        t.c_cflag &= !(libc::CSIZE | libc::PARENB);
+        t.c_cflag |= libc::CS8 | libc::CREAD;
+        // stty "-hupcl": keep DTR/RTS on close so the ESP32 is not reset.
+        t.c_cflag &= !libc::HUPCL;
+        // stty "min 0 time 10": reads return after at most 1 s with whatever arrived.
+        t.c_cc[libc::VMIN] = 0;
+        t.c_cc[libc::VTIME] = 10;
+        if libc::cfsetispeed(&mut t, libc::B115200) != 0 || libc::cfsetospeed(&mut t, libc::B115200) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::tcsetattr(fd, libc::TCSANOW, &t) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn serial_configure(_file: &std::fs::File) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "USB serial requires Linux"))
+}
+
 #[cfg(target_os = "linux")]
 fn serial_pulse_reset(file: &std::fs::File) -> bool {
     use std::os::unix::io::AsRawFd;
@@ -182,27 +226,24 @@ fn spawn_usb_serial(path: PathBuf, key: Zeroizing<Vec<u8>>, engine: Shared) {
         let mut budget = 0;
         let mut last_reset: Option<Instant> = None;
         loop {
-            // stty configures a real tty. No shell or network listener is used.
-            let configured = Command::new("stty")
-                .arg("-F").arg(&path)
-                .args(["115200", "raw", "-echo", "-hupcl", "min", "0", "time", "10"])
-                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-                .status();
-            if !configured.is_ok_and(|status| status.success()) {
-                engine.lock().unwrap().status("esp32", "unavailable", Some(
-                    "USB serial unavailable; check device path, permissions/dialout group and stty".into()
-                ));
-                thread::sleep(Duration::from_secs(2));
-                continue;
-            }
             let mut serial = match OpenOptions::new().read(true).write(true).open(&path) {
                 Ok(file) => file,
                 Err(error) => {
-                    engine.lock().unwrap().status("esp32", "unavailable", Some(error.to_string()));
+                    engine.lock().unwrap().status("esp32", "unavailable", Some(format!(
+                        "{error}; check device path and permissions/dialout group"
+                    )));
                     thread::sleep(Duration::from_secs(2));
                     continue;
                 }
             };
+            // Configure the tty in place (no external stty). No shell or network listener is used.
+            if let Err(error) = serial_configure(&serial) {
+                engine.lock().unwrap().status("esp32", "unavailable", Some(format!(
+                    "USB serial configuration failed: {error}"
+                )));
+                thread::sleep(Duration::from_secs(2));
+                continue;
+            }
             serial_flush_rx(&serial);
             let mut frames = SerialFrames::default();
             engine.lock().unwrap().status("esp32", "waiting", None);
@@ -298,69 +339,97 @@ fn spawn_usb_serial(path: PathBuf, key: Zeroizing<Vec<u8>>, engine: Shared) {
 }
 fn spawn_udp(addr: SocketAddr, name: String, engine: Shared, key: Option<Zeroizing<Vec<u8>>>) {
     thread::spawn(move || {
-        let socket = match UdpSocket::bind(addr) {
-            Ok(s) => s,
-            Err(e) => {
-                engine
-                    .lock()
-                    .unwrap()
-                    .status(&name, "bind failed", Some(e.to_string()));
-                return;
-            }
-        };
         // Oversize datagrams are never accepted after truncation.
         let mut buf = [0u8; 16_384];
         let mut last_seq = None;
         let mut budget_start = Instant::now();
         let mut budget = 0;
+        let mut backoff = Duration::from_secs(1);
+        // Outer loop: (re)bind. The tailnet address may not exist yet at boot, or
+        // may vanish briefly when Headscale/Tailscale flaps; never give up on a port.
         loop {
-            let n = match socket.recv_from(&mut buf) {
-                Ok((n, _)) => n,
-                Err(err) => {
-                    engine
-                        .lock()
-                        .unwrap()
-                        .status(&name, "receive failed", Some(err.to_string()));
-                    return;
-                }
-            };
-            if n >= 9000 {
-                engine
-                    .lock()
-                    .unwrap()
-                    .reject(&name, "oversized wire datagram");
-                continue;
-            }
-            if budget_start.elapsed() >= Duration::from_secs(1) {
-                budget_start = Instant::now();
-                budget = 0;
-            }
-            budget += 1;
-            if budget > 100 {
-                engine.lock().unwrap().reject(&name, "100 packet/s limit");
-                continue;
-            }
-            let data = match key.as_ref() {
-                Some(k) => match esp_decode(&buf[..n], k, last_seq) {
-                    Ok((seq, data)) => {
-                        last_seq = Some(seq);
-                        data
-                    }
-                    Err(err) => {
-                        engine.lock().unwrap().reject(&name, &err);
-                        continue;
-                    }
-                },
-                None if (32..=4096).contains(&n) => buf[..n].to_vec(),
-                None => {
-                    engine
-                        .lock()
-                        .unwrap()
-                        .reject(&name, "raw datagram must contain 32..4096 bytes");
+            let socket = match UdpSocket::bind(addr) {
+                Ok(s) => s,
+                Err(e) => {
+                    engine.lock().unwrap().status(
+                        &name,
+                        "bind failed",
+                        Some(format!("{e}; retrying in {}s", backoff.as_secs())),
+                    );
+                    thread::sleep(backoff);
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
                     continue;
                 }
             };
-            engine.lock().unwrap().ingest(&name, &data, true);
+            backoff = Duration::from_secs(1);
+            {
+                let mut e = engine.lock().unwrap();
+                if e.sources.get(&name).is_some_and(|s| s.status == "bind failed" || s.status == "receive failed") {
+                    e.status(&name, "waiting", None);
+                }
+            }
+            let mut consecutive_errors = 0u32;
+            loop {
+                let n = match socket.recv_from(&mut buf) {
+                    Ok((n, _)) => {
+                        consecutive_errors = 0;
+                        n
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        consecutive_errors += 1;
+                        engine.lock().unwrap().status(
+                            &name,
+                            "receive failed",
+                            Some(format!("{err}; retrying")),
+                        );
+                        if consecutive_errors >= 5 {
+                            // Persistent failure: drop the socket and rebind.
+                            thread::sleep(Duration::from_secs(1));
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
+                };
+                if n >= 9000 {
+                    engine
+                        .lock()
+                        .unwrap()
+                        .reject(&name, "oversized wire datagram");
+                    continue;
+                }
+                if budget_start.elapsed() >= Duration::from_secs(1) {
+                    budget_start = Instant::now();
+                    budget = 0;
+                }
+                budget += 1;
+                if budget > 100 {
+                    engine.lock().unwrap().reject(&name, "100 packet/s limit");
+                    continue;
+                }
+                let data = match key.as_ref() {
+                    Some(k) => match esp_decode(&buf[..n], k, last_seq) {
+                        Ok((seq, data)) => {
+                            last_seq = Some(seq);
+                            data
+                        }
+                        Err(err) => {
+                            engine.lock().unwrap().reject(&name, &err);
+                            continue;
+                        }
+                    },
+                    None if (32..=4096).contains(&n) => buf[..n].to_vec(),
+                    None => {
+                        engine
+                            .lock()
+                            .unwrap()
+                            .reject(&name, "raw datagram must contain 32..4096 bytes");
+                        continue;
+                    }
+                };
+                engine.lock().unwrap().ingest(&name, &data, true);
+            }
         }
     });
 }
@@ -577,7 +646,10 @@ fn parse_bluetooth(text: &str) -> Vec<(String, i16)> {
     // independent temporal samples and cannot instantly finish warmup.
     latest.into_iter().collect()
 }
-fn bounded_command(program: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
+/// Runs a command with a hard deadline. Returns the output and whether the deadline
+/// was hit. With `keep_on_deadline`, output collected before the deadline is kept
+/// (BlueZ can stall after emitting valid RSSI); otherwise a deadline is an error.
+fn bounded_command(program: &str, args: &[&str], timeout: Duration, keep_on_deadline: bool) -> Result<(String, bool), String> {
     let mut child = Command::new(program)
         .args(args)
         .env("LC_ALL", "C")
@@ -593,6 +665,7 @@ fn bounded_command(program: &str, args: &[&str], timeout: Duration) -> Result<St
         stdout.take(65537).read_to_end(&mut bytes).map(|_| bytes)
     });
     let start = Instant::now();
+    let mut hit_deadline = false;
     let result = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -608,7 +681,8 @@ fn bounded_command(program: &str, args: &[&str], timeout: Duration) -> Result<St
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break Err(format!("{program} timed out"));
+                hit_deadline = true;
+                break if keep_on_deadline { Ok(()) } else { Err(format!("{program} timed out")) };
             }
             Err(e) => {
                 let _ = child.kill();
@@ -625,7 +699,12 @@ fn bounded_command(program: &str, args: &[&str], timeout: Duration) -> Result<St
     if bytes.len() > 65536 {
         return Err(format!("{program} output exceeded 64 KiB"));
     }
-    String::from_utf8(bytes).map_err(|_| format!("{program} output is not UTF-8"))
+    if hit_deadline && bytes.is_empty() {
+        return Err(format!("{program} timed out"));
+    }
+    String::from_utf8(bytes)
+        .map(|text| (text, hit_deadline))
+        .map_err(|_| format!("{program} output is not UTF-8"))
 }
 fn start_radios(c: &Config, engine: &Shared) {
     for (name, enabled, provenance) in [
@@ -667,6 +746,7 @@ fn radio_loop(name: &str, c: RadioConfig, engine: Shared) {
                 "iw",
                 &["dev", c.wifi_interface.as_deref().unwrap_or(""), "link"],
                 Duration::from_secs(3),
+                false,
             )
         } else {
             bounded_command(
@@ -678,6 +758,7 @@ fn radio_loop(name: &str, c: RadioConfig, engine: Shared) {
                     "on",
                 ],
                 Duration::from_secs(c.bluetooth_scan_seconds + 2),
+                true,
             )
         };
         match output {
@@ -685,7 +766,7 @@ fn radio_loop(name: &str, c: RadioConfig, engine: Shared) {
                 .lock()
                 .unwrap()
                 .status(name, "unavailable", Some(error)),
-            Ok(text) => {
+            Ok((text, hit_deadline)) => {
                 if name == "bluetooth"
                     && [
                         "No default controller available",
@@ -724,7 +805,9 @@ fn radio_loop(name: &str, c: RadioConfig, engine: Shared) {
                         }
                         let s = e.sources.get_mut(name).unwrap();
                         s.last_seen = Some(now());
-                        s.last_error = None;
+                        s.last_error = hit_deadline.then(|| {
+                            format!("{name} scan hit its hard deadline; kept the valid RSSI it emitted")
+                        });
                         s.status = "observing".into();
                         s.radio = Some(metrics);
                     }
@@ -797,9 +880,14 @@ mod radio_tests {
         #[cfg(unix)]
         {
             let start = Instant::now();
-            assert!(bounded_command("sleep", &["3"], Duration::from_millis(50))
+            assert!(bounded_command("sleep", &["3"], Duration::from_millis(50), false)
                 .unwrap_err()
                 .contains("timed out"));
+            // Deadline with no output still fails, even when partial output may be kept.
+            assert!(bounded_command("sleep", &["3"], Duration::from_millis(50), true).is_err());
+            // Deadline after valid output keeps the output and reports the deadline.
+            let (text, hit) = bounded_command("sh", &["-c", "echo RSSI-line; exec sleep 3"], Duration::from_millis(300), true).unwrap();
+            assert!(hit && text.contains("RSSI-line"));
             assert!(start.elapsed() < Duration::from_secs(2));
         }
     }

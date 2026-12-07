@@ -72,6 +72,9 @@ pub struct GuitarLedger {
     path: Option<PathBuf>,
     key: Option<Arc<LedgerKey>>,
     entries: VecDeque<LedgerEntry>,
+    /// key_id -> (seq, entry_hash, verified) for every mint seal, kept beyond the
+    /// 200-entry in-memory window so old vaults still show their ledger seal.
+    seals: std::collections::HashMap<String, (u64, String, bool)>,
     next_seq: u64,
     last_hash: String,
     session: Option<GuitarSession>,
@@ -87,6 +90,7 @@ impl Default for GuitarLedger {
             path: None,
             key: None,
             entries: VecDeque::new(),
+            seals: Default::default(),
             next_seq: 1,
             last_hash: "0".repeat(128),
             session: None,
@@ -128,6 +132,7 @@ impl GuitarLedger {
                     ledger.next_seq = expected_seq;
                     ledger.last_hash = expected_prev.clone();
                     ledger.total_entries += 1;
+                    ledger.note_seal(&entry);
                     ledger.entries.push_back(entry);
                     while ledger.entries.len() > MAX_IN_MEMORY {
                         ledger.entries.pop_front();
@@ -226,7 +231,12 @@ impl GuitarLedger {
         (self.next_seq, self.last_hash.clone())
     }
 
-    pub fn append(&mut self, entry: LedgerEntry) {
+    /// Writes the entry to disk first; the in-memory chain head only advances once
+    /// the file has it, so a failed write can never desynchronize memory and file.
+    pub fn append(&mut self, entry: LedgerEntry) -> Result<(), String> {
+        if let Some(path) = self.path.as_ref() {
+            append_jsonl(path, &entry).map_err(|e| format!("guitar_ledger write failed: {e}"))?;
+        }
         if !entry.verified {
             self.chain_verified = false;
             self.verification_errors += 1;
@@ -234,15 +244,22 @@ impl GuitarLedger {
         self.next_seq = entry.seq.saturating_add(1);
         self.last_hash = entry.entry_hash.clone();
         self.total_entries += 1;
-        if let Some(path) = self.path.as_ref() {
-            if let Err(e) = append_jsonl(path, &entry) {
-                eprintln!("aoi-harvest: guitar_ledger write failed: {e}");
-            }
-        }
+        self.note_seal(&entry);
         self.entries.push_back(entry);
         while self.entries.len() > MAX_IN_MEMORY {
             self.entries.pop_front();
         }
+        Ok(())
+    }
+
+    fn note_seal(&mut self, entry: &LedgerEntry) {
+        if let Some(id) = entry.key_id.as_ref() {
+            self.seals.insert(id.clone(), (entry.seq, entry.entry_hash.clone(), entry.verified));
+        }
+    }
+
+    pub fn seal_for_key_id(&self, key_id: &str) -> Option<(u64, String, bool)> {
+        self.seals.get(key_id).cloned()
     }
 
     pub fn summary(&self) -> serde_json::Value {
@@ -273,13 +290,6 @@ impl GuitarLedger {
             "last_hash": last.map(|e| &e.entry_hash[..16.min(e.entry_hash.len())]),
             "last_guitar_sources": last.map(|e| e.guitar_sources.clone()).unwrap_or_default(),
         })
-    }
-
-    pub fn find_by_key_id(&self, key_id: &str) -> Option<&LedgerEntry> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|e| e.key_id.as_deref() == Some(key_id))
     }
 
     pub fn detail(&self) -> serde_json::Value {
@@ -399,6 +409,7 @@ pub fn verify_ledger_file(
     let mut head_hash: Option<String> = None;
     let mut head_key_id: Option<String> = None;
     let mut head_timestamp: Option<u64> = None;
+    let mut head_event: Option<String> = None;
 
     for (idx, line) in text.lines().enumerate() {
         let trimmed = line.trim();
@@ -443,6 +454,7 @@ pub fn verify_ledger_file(
         head_hash = Some(entry.entry_hash);
         head_key_id = entry.key_id;
         head_timestamp = Some(entry.timestamp);
+        head_event = Some(entry.event);
         count += 1;
     }
     if count == 0 {
@@ -458,6 +470,7 @@ pub fn verify_ledger_file(
         "head_hash": head_hash,
         "head_timestamp": head_timestamp,
         "head_key_id": head_key_id,
+        "head_event": head_event,
     }))
 }
 
@@ -513,7 +526,7 @@ mod tests {
             signer_public_hex: key.public_hex.clone(), signature_hex: sig, verified: true,
         };
         assert!(verify_entry(&entry, 1, &"0".repeat(128), Some(&key.public_hex)));
-        l.append(entry.clone());
+        l.append(entry.clone()).unwrap();
 
         // Clean reload verifies whole chain with pinned key
         let reloaded = GuitarLedger::load(Some(path.clone()), Some(key.clone()));
@@ -560,7 +573,7 @@ mod tests {
                 stream_mcv: Some(6.1), stream_shannon: Some(7.3), stream_chi_square: Some(8400.0),
                 key_id: Some(kid), pqc_algorithms: algos,
                 signer_public_hex: key.public_hex.clone(), signature_hex: sig, verified: true,
-            });
+            }).unwrap();
         }
 
         let pstr = path.to_str().unwrap();
@@ -568,6 +581,9 @@ mod tests {
         assert_eq!(ok["entries"], 2);
         assert_eq!(ok["chain_verified"], true);
         assert_eq!(ok["head_seq"], 2);
+        assert_eq!(ok["head_event"], "manual_crystallize");
+        assert_eq!(l.seal_for_key_id("key-1").map(|s| s.0), Some(2));
+        assert_eq!(GuitarLedger::load(Some(path.clone()), Some(key.clone())).seal_for_key_id("key-0").map(|s| s.0), Some(1));
         assert_eq!(ok["signer_fingerprint"], key.fingerprint);
 
         // Wrong pinned fingerprint must fail
